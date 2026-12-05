@@ -1,0 +1,65 @@
+name: CI
+
+# Builds the crate for the targets of the boards and compiles the header for each board. No board
+# runs here: the templates and the examples run this code on the boards.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: rust
+    # The build script of libtock asks for app addresses, even for a library. These are the
+    # Nucleo-F411RE ones; nothing links here.
+    env:
+      LIBTOCK_LINKER_FLASH: "0x08040000"
+      LIBTOCK_LINKER_RAM: "0x20008000"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy and build
+        run: |
+          for target in thumbv7em-none-eabi riscv32imc-unknown-none-elf; do
+            cargo clippy --locked --target "$target" -- -D warnings
+            cargo build --locked --release --target "$target"
+          done
+
+  cpp:
+    name: C++
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The headers of newlib and libstdc++, not their libraries: the check compiles and links nothing.
+      - name: Arm toolchain
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-dev
+      # The commit of the templates.
+      - name: libtock-c
+        run: |
+          git init -q libtock-c
+          git -C libtock-c fetch -q --depth 1 https://github.com/tock/libtock-c 8dad482b65b37ce5eb2c79f9fd6894bca771de71
+          git -C libtock-c checkout -q FETCH_HEAD
+      - name: Compile the header for each board
+        run: |
+          for board in NUCLEO_F411RE RASPBERRY_PI_PICO_2 XIAO_ESP32C3 NRF52840_DK NUCLEO_H753ZI; do
+            arm-none-eabi-g++ -std=gnu++20 -fno-exceptions -fno-rtti -mcpu=cortex-m4 -mthumb -Wall -Wextra -Werror \
+              -fsyntax-only -DHILSHARE_BOARD_$board -DHILSHARE_STACK_SIZE=16384 -DHILSHARE_APP_VERSION=0.1.0 \
+              -Icpp/include -Ilibtock-c cpp/test/compile.cc
+          done

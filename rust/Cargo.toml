@@ -1,0 +1,13 @@
+[package]
+name = "hilshare-run"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "Apache-2.0"
+description = "The check code inside every HILShare app"
+repository = "https://github.com/hilshare/run"
+publish = false
+
+[dependencies]
+# The rev of the templates. Two revs of libtock in one app give two runtimes and a link error.
+libtock = { git = "https://github.com/tock/libtock-rs", rev = "b7f17591e43607474958ed7d117ba831e54e1017" }
