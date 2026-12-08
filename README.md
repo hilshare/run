@@ -29,7 +29,7 @@ HILSHARE_CHECK name=crc32 status=PASS answer=414fa339 cycles=1297 us=12.97 overh
 ## Rust
 
 ```toml
-hilshare-run = { git = "https://github.com/hilshare/run", tag = "v0.1.0" }
+hilshare-run = { git = "https://github.com/hilshare/run", tag = "v0.1.1" }
 ```
 
 ```rust
@@ -57,9 +57,15 @@ fn main() {
 | `.expect(expected, task)` | Passes if every run returns `expected` |
 | `.expect_close(expected, tolerance, task)` | The same for `f32` or `f64`, within `tolerance` |
 
+Put `.setup()` last, right before `.expect`: it gives you a `SetupCheck`, which only has `.expect`
+and `.expect_close`. So `run.check("fft").samples(10).budget(B).setup(make_input).expect(...)`
+works, and `.setup(make_input).budget(B)` won't compile.
+
 `stack_size!` goes in place of libtock's, and its size must match `--stack` in `build-tab.sh`.
 `start!` reads the board from `HILSHARE_BOARD`, which `build-tab.sh` sets. The libtock-rs rev of
-your app must be the same as the one here.
+your app must be the same as the one in [`rust/Cargo.toml`](rust/Cargo.toml), which is
+`b7f17591e43607474958ed7d117ba831e54e1017`. Two revs in one app give you two runtimes and a link
+error.
 
 ## C++
 

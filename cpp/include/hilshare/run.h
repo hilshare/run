@@ -197,7 +197,7 @@ void format_answer(char (&printed)[answer_size], Answer answer) {
   } else if constexpr (std::is_same_v<Answer, Hexadecimal>) {
     snprintf(printed, sizeof(printed), "%08lx", static_cast<unsigned long>(answer.value));
   } else if constexpr (std::is_floating_point_v<Answer>) {
-    snprintf(printed, sizeof(printed), "%f", static_cast<double>(answer));
+    snprintf(printed, sizeof(printed), "%.8g", static_cast<double>(answer));
   } else if constexpr (std::is_signed_v<Answer>) {
     int64_t value = answer;
     // Two's complement: the magnitude of INT64_MIN fits in a uint64_t.
