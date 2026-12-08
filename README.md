@@ -72,8 +72,10 @@ error.
 Add a line to `fetch-dependencies.sh`, and the include path to your `Makefile`:
 
 ```sh
-fetch run https://github.com/hilshare/run <commit>
+fetch run https://github.com/hilshare/run c4346c9d3b1128bd82eae878f8a0c3af446a4714
 ```
+
+That's the commit of `v0.1.1`.
 
 ```make
 override CPPFLAGS += -Ithird-party/run/cpp/include
