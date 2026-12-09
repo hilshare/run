@@ -21,7 +21,7 @@ run, off the clock.
 The check line looks like this:
 
 ```
-HILSHARE_CHECK name=crc32 status=PASS answer=414fa339 cycles=1297 us=12.97 overhead_us=15.55 samples=5 stack_bytes=512
+HILSHARE_CHECK name=fibonacci status=PASS answer=55 cycles=2416 us=24.16 overhead_us=15.94 samples=5 stack_bytes=848
 ```
 
 `stack_bytes` is from the first run.
@@ -33,16 +33,14 @@ hilshare-run = { git = "https://github.com/hilshare/run", tag = "v0.1.1" }
 ```
 
 ```rust
-use hilshare_run::Hexadecimal;
-
 hilshare_run::stack_size! {0x4000}
 
 fn main() {
     let Some(mut run) = hilshare_run::start!(Console::writer()) else {
         return;
     };
-    run.check("crc32")
-        .expect(Hexadecimal(0x414F_A339), || Hexadecimal(crc32(black_box(TEXT))));
+    run.check("fibonacci")
+        .expect(55, || fibonacci(black_box(10)));
     run.finish();
 }
 ```
@@ -89,9 +87,10 @@ int main() {
   if (!start_run(run)) {
     return 0;
   }
-  check(run, "crc32", Hexadecimal{0x414FA339}, [] {
-    keep(text);
-    return Hexadecimal{crc32(text, sizeof(text) - 1)};
+  check(run, "fibonacci", uint32_t{55}, [] {
+    uint32_t index = 10;
+    keep(index);
+    return fibonacci(index);
   });
   finish_run(run);
   return 0;
