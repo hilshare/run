@@ -21,6 +21,15 @@ int main() {
   check_close(run, "float", 1.0f, 0.01f, [] { return 1.0f; });
   check_close(run, "double", 1.0, 0.01, [] { return 1.0; }, {.warm_up = 0});
   check_close_with_setup(run, "double_setup", 1.0, 0.01, [] { return Buffer{}; }, [](Buffer&) { return 1.0; });
+  check(run, "keep", uint32_t{2}, [] {
+    const uint32_t constant = 1;
+    uint32_t variable = 1;
+    float number = 1.0f;
+    keep(constant);
+    keep(variable);
+    keep(number);
+    return constant + variable + static_cast<uint32_t>(number) - 1;
+  });
   finish_run(run);
   return 0;
 }

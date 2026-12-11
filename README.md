@@ -14,6 +14,11 @@ Each check runs its task once to warm up the caches, then 5 more times on the cl
 mean of those 5, and every run has to give the expected answer. You can change both counts for
 each check.
 
+Reading the cycle counter is a syscall, so the read itself costs time. Right before each check,
+it times 32 back-to-back reads and subtracts the fastest one from every run; that's
+`overhead_us` on the line. `min_cycles` and `max_cycles` are the fastest and the slowest timed
+run, so a big gap tells you the check is noisy.
+
 If your task changes its own input (an in-place FFT, encrypting a buffer in place), the second run
 would get different input and fail. Give it a setup instead: setup makes a fresh input before each
 run, off the clock.
@@ -24,12 +29,13 @@ The check line looks like this:
 HILSHARE_CHECK name=fibonacci status=PASS answer=55 cycles=2416 us=24.16 overhead_us=15.94 samples=5 stack_bytes=848
 ```
 
-`stack_bytes` is from the first run.
+`stack_bytes` is from the first run. If less than 256 bytes of stack are free when the check
+starts, there's nothing to paint, so the line leaves `stack_bytes` off.
 
 ## Rust
 
 ```toml
-hilshare-run = { git = "https://github.com/hilshare/run", tag = "v0.1.1" }
+hilshare-run = { git = "https://github.com/hilshare/run", tag = "v0.2.0" }
 ```
 
 ```rust
@@ -105,8 +111,9 @@ int main() {
 | `check_close_with_setup(run, name, expected, tolerance, setup, task, options)` | Like `check_close`, with a setup |
 
 `options` is optional: `{.warm_up = 1, .samples = 5, .budget = {.nucleo_f411re = 40}}`.
-`keep(value)` stops the optimizer from working out your answer at build time. For your own answer
-type, write a `format_answer` next to the type. The `Makefile` gives `HILSHARE_BOARD_<BOARD>`,
+`keep(value)` stops the optimizer from working out your answer at build time. A number, an enum
+or a pointer stays in a register, so `keep()` adds nothing to the timed section. For your own
+answer type, write a `format_answer` next to the type. The `Makefile` gives `HILSHARE_BOARD_<BOARD>`,
 `HILSHARE_STACK_SIZE` and `HILSHARE_APP_VERSION`.
 
 ## Updating

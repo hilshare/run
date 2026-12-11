@@ -16,7 +16,9 @@
 //! ```
 //!
 //! By default a check runs its task once to warm up the caches, then 5 more times on the clock.
-//! `us` is the mean of those 5, and every run has to give the expected answer.
+//! `us` is the mean of those 5, `min_cycles` and `max_cycles` are the fastest and the slowest,
+//! and every run has to give the expected answer. Each check first times 32 back-to-back counter
+//! reads and subtracts the fastest pair from every run.
 
 #![no_std]
 
@@ -152,6 +154,8 @@ const CYCLE_COUNT_RESET: u32 = 3;
 /// The clock driver of the HILShare kernel. Command 1 returns the CPU clock in hertz.
 const CLOCK_RATE_DRIVER: u32 = 0xA0000;
 const CLOCK_RATE_HERTZ: u32 = 1;
+/// The read pairs at the start of each check. The fastest pair is the overhead of the check.
+const CALIBRATION_PAIRS: u32 = 32;
 
 /// Written over the free stack before a task. The deepest word that differs after the task
 /// is its peak.
@@ -237,15 +241,14 @@ impl<Output: Write> Write for Buffered<'_, Output> {
     }
 }
 
-/// The cycle counter, the CPU clock, and the round trip of one counter read.
+/// The cycle counter and the CPU clock.
 struct Timer {
     clock_hz: u32,
-    overhead_cycles: u32,
 }
 
 impl Timer {
-    /// Starts the cycle counter and measures the round trip. `Err` holds the check name of
-    /// the driver that is not available.
+    /// Starts the cycle counter. `Err` holds the check name of the driver that is not
+    /// available.
     fn start() -> Result<Self, &'static str> {
         let clock_hz = TockSyscalls::command(CLOCK_RATE_DRIVER, CLOCK_RATE_HERTZ, 0, 0)
             .get_success_u32()
@@ -254,30 +257,45 @@ impl Timer {
         if !TockSyscalls::command(CYCLE_COUNT_DRIVER, CYCLE_COUNT_START, 0, 0).is_success() {
             return Err("cycle_counter");
         }
-        let before = read_cycles();
-        let after = read_cycles();
-        Ok(Self {
-            clock_hz,
-            overhead_cycles: after.wrapping_sub(before),
-        })
-    }
-
-    /// Runs `task` once between two counter reads. Returns its result and its cycles, net of
-    /// the round trip.
-    fn cycles<T>(&self, task: impl FnOnce() -> T) -> (T, u32) {
-        let before = read_cycles();
-        let result = core::hint::black_box(task());
-        let after = read_cycles();
-        let cycles = after
-            .wrapping_sub(before)
-            .saturating_sub(self.overhead_cycles);
-        (result, cycles)
+        Ok(Self { clock_hz })
     }
 
     /// `cycles × 100 000 000 / clock_hz`.
     fn hundredths_of_a_microsecond(&self, cycles: u32) -> u64 {
         u64::from(cycles) * 100_000_000 / u64::from(self.clock_hz)
     }
+}
+
+/// The round trip of one counter read: the minimum of `CALIBRATION_PAIRS` back-to-back pairs.
+/// A read is a system call, and the minimum is the pair with the kernel path in the caches.
+fn measure_overhead_cycles() -> u32 {
+    (0..CALIBRATION_PAIRS)
+        .map(|_| {
+            let before = read_cycles();
+            let after = read_cycles();
+            after.wrapping_sub(before)
+        })
+        .min()
+        .unwrap_or(0)
+}
+
+/// Runs `task` once between two counter reads. Returns its result and its cycles, net of
+/// `overhead_cycles`.
+fn measure_cycles<T>(overhead_cycles: u32, task: impl FnOnce() -> T) -> (T, u32) {
+    let before = read_cycles();
+    let result = core::hint::black_box(task());
+    let after = read_cycles();
+    let cycles = after.wrapping_sub(before).saturating_sub(overhead_cycles);
+    (result, cycles)
+}
+
+/// The timed samples of one check, net of the overhead.
+struct Timing {
+    mean_cycles: u32,
+    minimum_cycles: u32,
+    maximum_cycles: u32,
+    overhead_cycles: u32,
+    sample_count: u32,
 }
 
 /// `CYCCNT` is 32 bits. `wrapping_sub` holds across one wrap.
@@ -294,20 +312,23 @@ fn stack() -> (usize, usize) {
 }
 
 /// Fills `STACK_PATTERN` from the stack limit to `STACK_PAINT_MARGIN` below this frame, and
-/// returns the end of the fill.
+/// returns the end of the fill. `None` if that span is empty.
 #[inline(never)]
-fn paint_stack() -> usize {
+fn paint_stack() -> Option<usize> {
     let frame_marker = 0u8;
     let frame = core::hint::black_box(core::ptr::addr_of!(frame_marker)) as usize;
     let (start, _) = stack();
-    let end = (frame - STACK_PAINT_MARGIN) & !3;
+    let end = frame.saturating_sub(STACK_PAINT_MARGIN) & !3;
+    if end <= start {
+        return None;
+    }
     let mut address = start;
     while address < end {
         // SAFETY: [start, end) is in the stack memory, below every live frame.
         unsafe { core::ptr::write_volatile(address as *mut u32, STACK_PATTERN) };
         address += 4;
     }
-    end
+    Some(end)
 }
 
 /// From the stack top to the deepest word that does not hold `STACK_PATTERN`. A task that
@@ -396,7 +417,8 @@ impl<Output: Write> Run<Output> {
         );
     }
 
-    /// Prints the check line. `expected=` is on the line only if an answer was wrong.
+    /// Prints the check line. `expected=` is on the line only if an answer was wrong, and
+    /// `stack_bytes=` only if the stack was painted.
     #[allow(clippy::too_many_arguments)]
     fn report(
         &mut self,
@@ -404,15 +426,14 @@ impl<Output: Write> Run<Output> {
         answer_is_correct: bool,
         answer: &impl Display,
         expected: &impl Display,
-        mean_cycles: u32,
-        sample_count: u32,
-        stack_bytes: usize,
+        timing: &Timing,
+        stack_bytes: Option<usize>,
         budget_microseconds: Option<u32>,
     ) {
-        let time = self.timer.hundredths_of_a_microsecond(mean_cycles);
+        let time = self.timer.hundredths_of_a_microsecond(timing.mean_cycles);
         let overhead = self
             .timer
-            .hundredths_of_a_microsecond(self.timer.overhead_cycles);
+            .hundredths_of_a_microsecond(timing.overhead_cycles);
         let passed = answer_is_correct
             && budget_microseconds.is_none_or(|budget| time <= u64::from(budget) * 100);
         let status = if passed { "PASS" } else { "FAIL" };
@@ -428,16 +449,23 @@ impl<Output: Write> Run<Output> {
         }
         let _ = write!(
             line,
-            " cycles={mean_cycles} us={}.{:02} overhead_us={}.{:02} samples={sample_count}",
+            " cycles={} min_cycles={} max_cycles={} us={}.{:02} overhead_us={}.{:02} samples={}",
+            timing.mean_cycles,
+            timing.minimum_cycles,
+            timing.maximum_cycles,
             time / 100,
             time % 100,
             overhead / 100,
-            overhead % 100
+            overhead % 100,
+            timing.sample_count
         );
         if let Some(budget) = budget_microseconds {
             let _ = write!(line, " budget_us={budget}");
         }
-        let _ = writeln!(line, " stack_bytes={stack_bytes}");
+        if let Some(stack_bytes) = stack_bytes {
+            let _ = write!(line, " stack_bytes={stack_bytes}");
+        }
+        let _ = writeln!(line);
         let _ = line.flush();
         self.total += 1;
         self.passed += usize::from(passed);
@@ -539,9 +567,10 @@ impl<Output: Write, Setup> SetupCheck<'_, Output, Setup> {
         );
     }
 
-    /// `warm_up_runs + sample_count` runs, each with a fresh input. The stack peak comes from the
-    /// first run, and the mean from the runs after the warm-up. The reported answer is the first
-    /// wrong one, or the last one.
+    /// `warm_up_runs + sample_count` runs, each with a fresh input. The overhead comes from
+    /// `measure_overhead_cycles` before the first run, the stack peak from the first run, and the
+    /// mean, the minimum and the maximum from the runs after the warm-up. The reported answer is
+    /// the first wrong one, or the last one.
     fn run_and_report<Input, Answer: Display>(
         self,
         expected: &impl Display,
@@ -560,26 +589,37 @@ impl<Output: Write, Setup> SetupCheck<'_, Output, Setup> {
         } = check;
         // The name comes first, so that the log names the check after a hang or a panic.
         let _ = writeln!(run.console, "running {}", Spaceless(name));
-        let mut stack_bytes = 0;
+        let overhead_cycles = measure_overhead_cycles();
+        let mut stack_bytes = None;
         let mut total_cycles: u64 = 0;
+        let mut minimum_cycles = u32::MAX;
+        let mut maximum_cycles = 0;
         let mut all_correct = true;
         let mut reported = None;
         for index in 0..warm_up_runs.saturating_add(sample_count) {
             let mut input = setup();
-            let painted_end = if index == 0 { paint_stack() } else { 0 };
-            let (answer, cycles) = run.timer.cycles(|| task(&mut input));
-            if index == 0 {
-                stack_bytes = peak_stack_bytes(painted_end);
+            let painted_end = if index == 0 { paint_stack() } else { None };
+            let (answer, cycles) = measure_cycles(overhead_cycles, || task(&mut input));
+            if let Some(painted_end) = painted_end {
+                stack_bytes = Some(peak_stack_bytes(painted_end));
             }
             if index >= warm_up_runs {
                 total_cycles += u64::from(cycles);
+                minimum_cycles = minimum_cycles.min(cycles);
+                maximum_cycles = maximum_cycles.max(cycles);
             }
             if all_correct {
                 all_correct = is_correct(&answer);
                 reported = Some(answer);
             }
         }
-        let mean_cycles = (total_cycles / u64::from(sample_count)) as u32;
+        let timing = Timing {
+            mean_cycles: (total_cycles / u64::from(sample_count)) as u32,
+            minimum_cycles,
+            maximum_cycles,
+            overhead_cycles,
+            sample_count,
+        };
         let limit = Some(budget.microseconds(run.board)).filter(|&limit| limit != u32::MAX);
         if let Some(answer) = reported {
             run.report(
@@ -587,8 +627,7 @@ impl<Output: Write, Setup> SetupCheck<'_, Output, Setup> {
                 all_correct,
                 &answer,
                 expected,
-                mean_cycles,
-                sample_count,
+                &timing,
                 stack_bytes,
                 limit,
             );

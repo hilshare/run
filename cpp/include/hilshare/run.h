@@ -3,7 +3,9 @@
 // lines that HILShare reads. Include it from main.cc only.
 //
 // By default a check runs its task once to warm up the caches, then 5 more times on the clock.
-// `us` is the mean of those 5, and every run has to give the expected answer.
+// `us` is the mean of those 5, `min_cycles` and `max_cycles` are the fastest and the slowest,
+// and every run has to give the expected answer. Each check first times 32 back-to-back counter
+// reads and subtracts the fastest pair from every run.
 //
 // The Makefile gives three defines: HILSHARE_BOARD_<BOARD>, HILSHARE_STACK_SIZE and
 // HILSHARE_APP_VERSION.
@@ -33,6 +35,8 @@ constexpr uint32_t cycle_count_reset = 3;
 // The clock driver of the HILShare kernel. Command 1 returns the CPU clock in hertz.
 constexpr uint32_t clock_rate_driver = 0xA0000;
 constexpr uint32_t clock_rate_hertz = 1;
+// The read pairs at the start of each check. The fastest pair is the overhead of the check.
+constexpr uint32_t calibration_pairs = 32;
 
 // crt0 puts the stack top at tock_app_memory_begins_at() + stack_size.
 constexpr uintptr_t stack_size = HILSHARE_STACK_SIZE;
@@ -45,6 +49,8 @@ constexpr uintptr_t stack_paint_margin = 256;
 constexpr size_t answer_size = 65;
 // The budget of a check with no limit on its time.
 constexpr uint32_t no_budget = UINT32_MAX;
+// The stack_bytes of a check whose stack was not painted. The key is then left off the line.
+constexpr uintptr_t no_stack_bytes = 0;
 
 // A time limit in microseconds for each board. A board that you leave out has no limit.
 struct Budget {
@@ -88,10 +94,9 @@ constexpr uint32_t budget_microseconds(Budget budget) {
 #endif
 }
 
-// The cycle counter, the CPU clock, and the round trip of one counter read.
+// The cycle counter and the CPU clock.
 struct Timer {
   uint32_t clock_hz;
-  uint32_t overhead_cycles;
 };
 
 // One run of your app: the timer and the tally of the checks.
@@ -101,10 +106,20 @@ struct Run {
   int total;
 };
 
-// Keeps `value`, and each memory write before this point, inside the timed section.
+// Keeps `value`, and each memory write before this point, inside the timed section. A number, an
+// enum or a pointer stays in a register; any other value goes through its address.
 template <typename Value>
 inline void keep(Value& value) {
-  asm volatile("" : : "r"(&value) : "memory");
+  if constexpr ((std::is_arithmetic_v<Value> || std::is_enum_v<Value> || std::is_pointer_v<Value>)
+                && sizeof(Value) <= sizeof(void*)) {
+    if constexpr (std::is_const_v<Value>) {
+      asm volatile("" : : "r"(value) : "memory");
+    } else {
+      asm volatile("" : "+r"(value) : : "memory");
+    }
+  } else {
+    asm volatile("" : : "r"(&value) : "memory");
+  }
 }
 
 // CYCCNT is 32 bits. Unsigned subtraction holds across one wrap.
@@ -114,8 +129,8 @@ uint32_t read_cycles() {
   return static_cast<uint32_t>(count);
 }
 
-// Starts the cycle counter and measures the round trip. Returns the check name of the
-// driver that is not available, or nullptr.
+// Starts the cycle counter. Returns the check name of the driver that is not available, or
+// nullptr.
 const char* start_timer(Timer& timer) {
   if (tock_command_return_u32_to_returncode(command(clock_rate_driver, clock_rate_hertz, 0, 0),
                                             &timer.clock_hz) != RETURNCODE_SUCCESS) {
@@ -126,19 +141,32 @@ const char* start_timer(Timer& timer) {
       != RETURNCODE_SUCCESS) {
     return "cycle_counter";
   }
-  uint32_t before = read_cycles();
-  uint32_t after = read_cycles();
-  timer.overhead_cycles = after - before;
   return nullptr;
 }
 
-// Fills stack_pattern from the stack limit to stack_paint_margin below this frame, and
-// returns the end of the fill.
+// The round trip of one counter read: the minimum of calibration_pairs back-to-back pairs. A
+// read is a system call, and the minimum is the pair with the kernel path in the caches.
+uint32_t measure_overhead_cycles() {
+  uint32_t minimum = UINT32_MAX;
+  for (uint32_t pair = 0; pair < calibration_pairs; pair++) {
+    uint32_t before = read_cycles();
+    uint32_t after = read_cycles();
+    uint32_t elapsed = after - before;
+    minimum = elapsed < minimum ? elapsed : minimum;
+  }
+  return minimum;
+}
+
+// Fills stack_pattern from the stack limit to stack_paint_margin below this frame, and returns
+// the end of the fill. Returns 0 if that span is empty.
 __attribute__((noinline)) uintptr_t paint_stack() {
   volatile uint8_t frame_marker = 0;
   uintptr_t frame = reinterpret_cast<uintptr_t>(&frame_marker);
   uintptr_t start = reinterpret_cast<uintptr_t>(tock_app_memory_begins_at());
-  uintptr_t end = (frame - stack_paint_margin) & ~uintptr_t{3};
+  uintptr_t end = frame > stack_paint_margin ? (frame - stack_paint_margin) & ~uintptr_t{3} : 0;
+  if (end <= start) {
+    return 0;
+  }
   for (uintptr_t address = start; address < end; address += 4) {
     *reinterpret_cast<volatile uint32_t*>(address) = stack_pattern;
   }
@@ -156,16 +184,16 @@ uintptr_t peak_stack_bytes(uintptr_t painted_end) {
   return start + stack_size - address;
 }
 
-// Runs `task` once between two counter reads, and returns its cycles net of the round trip.
-// The task passes its inputs and its result through keep(), so its work stays between the
-// two reads.
+// Runs `task` once between two counter reads, and returns its cycles net of overhead_cycles.
+// The task passes its inputs and its result through keep(), so its work stays between the two
+// reads.
 template <typename Task>
-uint32_t measure_cycles(const Timer& timer, Task task) {
+uint32_t measure_cycles(uint32_t overhead_cycles, Task task) {
   uint32_t before = read_cycles();
   task();
   uint32_t after = read_cycles();
   uint32_t elapsed = after - before;
-  return elapsed > timer.overhead_cycles ? elapsed - timer.overhead_cycles : 0;
+  return elapsed > overhead_cycles ? elapsed - overhead_cycles : 0;
 }
 
 // cycles × 100 000 000 / clock_hz.
@@ -242,15 +270,17 @@ void print_spaceless(const char* text) {
   }
 }
 
-// Prints the check line. expected= is on the line only if an answer was wrong.
+// Prints the check line. expected= is on the line only if an answer was wrong, and stack_bytes=
+// only if the stack was painted.
 template <typename Answer>
 void report(Run& run, const char* name, bool answer_is_correct, Answer answer, Answer expected,
-            uint32_t mean_cycles, uint32_t samples, uintptr_t stack_bytes, uint32_t budget_microseconds) {
+            uint32_t mean_cycles, uint32_t minimum_cycles, uint32_t maximum_cycles, uint32_t overhead_cycles,
+            uint32_t samples, uintptr_t stack_bytes, uint32_t budget_microseconds) {
   char printed[answer_size];
   format_answer(printed, answer);
   make_spaceless(printed);
   uint64_t time = hundredths_of_a_microsecond(run.timer, mean_cycles);
-  uint64_t overhead = hundredths_of_a_microsecond(run.timer, run.timer.overhead_cycles);
+  uint64_t overhead = hundredths_of_a_microsecond(run.timer, overhead_cycles);
   bool passed = answer_is_correct
       && (budget_microseconds == no_budget || time <= static_cast<uint64_t>(budget_microseconds) * 100);
   printf("HILSHARE_CHECK name=");
@@ -261,21 +291,26 @@ void report(Run& run, const char* name, bool answer_is_correct, Answer answer, A
     make_spaceless(printed);
     printf(" expected=%s", printed);
   }
-  printf(" cycles=%lu us=%lu.%02lu overhead_us=%lu.%02lu samples=%lu", static_cast<unsigned long>(mean_cycles),
-         static_cast<unsigned long>(time / 100), static_cast<unsigned long>(time % 100),
-         static_cast<unsigned long>(overhead / 100), static_cast<unsigned long>(overhead % 100),
-         static_cast<unsigned long>(samples));
+  printf(" cycles=%lu min_cycles=%lu max_cycles=%lu us=%lu.%02lu overhead_us=%lu.%02lu samples=%lu",
+         static_cast<unsigned long>(mean_cycles), static_cast<unsigned long>(minimum_cycles),
+         static_cast<unsigned long>(maximum_cycles), static_cast<unsigned long>(time / 100),
+         static_cast<unsigned long>(time % 100), static_cast<unsigned long>(overhead / 100),
+         static_cast<unsigned long>(overhead % 100), static_cast<unsigned long>(samples));
   if (budget_microseconds != no_budget) {
     printf(" budget_us=%lu", static_cast<unsigned long>(budget_microseconds));
   }
-  printf(" stack_bytes=%lu\n", static_cast<unsigned long>(stack_bytes));
+  if (stack_bytes != no_stack_bytes) {
+    printf(" stack_bytes=%lu", static_cast<unsigned long>(stack_bytes));
+  }
+  printf("\n");
   run.total++;
   run.passed += passed ? 1 : 0;
 }
 
-// warm_up + samples runs, each with a fresh input from setup(). The stack peak comes from the
-// first run, and the mean from the runs after the warm-up. The reported answer is the first wrong
-// one, or the last one.
+// warm_up + samples runs, each with a fresh input from setup(). The overhead comes from
+// measure_overhead_cycles() before the first run, the stack peak from the first run, and the
+// mean, the minimum and the maximum from the runs after the warm-up. The reported answer is the
+// first wrong one, or the last one.
 template <typename Answer, typename Setup, typename Task, typename IsCorrect>
 void run_check(Run& run, const char* name, Answer expected, Setup setup, Task task, IsCorrect is_correct,
                Options options) {
@@ -283,33 +318,39 @@ void run_check(Run& run, const char* name, Answer expected, Setup setup, Task ta
   printf("running ");
   print_spaceless(name);
   printf("\n");
+  uint32_t overhead_cycles = measure_overhead_cycles();
   uint32_t samples = options.samples == 0 ? 1 : options.samples;
   uint32_t runs = options.warm_up + samples;
   uint64_t total_cycles = 0;
-  uintptr_t stack_bytes = 0;
+  uint32_t minimum_cycles = UINT32_MAX;
+  uint32_t maximum_cycles = 0;
+  uintptr_t stack_bytes = no_stack_bytes;
   bool all_correct = true;
   Answer reported{};
   for (uint32_t index = 0; index < runs; index++) {
     auto input = setup();
     uintptr_t painted_end = index == 0 ? paint_stack() : 0;
     Answer answer{};
-    uint32_t cycles = measure_cycles(run.timer, [&] {
+    uint32_t cycles = measure_cycles(overhead_cycles, [&] {
       answer = task(input);
       keep(answer);
     });
-    if (index == 0) {
+    if (painted_end != 0) {
       stack_bytes = peak_stack_bytes(painted_end);
     }
     if (index >= options.warm_up) {
       total_cycles += cycles;
+      minimum_cycles = cycles < minimum_cycles ? cycles : minimum_cycles;
+      maximum_cycles = cycles > maximum_cycles ? cycles : maximum_cycles;
     }
     if (all_correct) {
       all_correct = is_correct(answer);
       reported = answer;
     }
   }
-  report(run, name, all_correct, reported, expected, static_cast<uint32_t>(total_cycles / samples), samples,
-         stack_bytes, budget_microseconds(options.budget));
+  report(run, name, all_correct, reported, expected, static_cast<uint32_t>(total_cycles / samples),
+         minimum_cycles, maximum_cycles, overhead_cycles, samples, stack_bytes,
+         budget_microseconds(options.budget));
 }
 
 // The input of a check with no setup.
