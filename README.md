@@ -26,7 +26,7 @@ run, off the clock.
 The check line looks like this:
 
 ```
-HILSHARE_CHECK name=fibonacci status=PASS answer=55 cycles=2416 us=24.16 overhead_us=15.94 samples=5 stack_bytes=848
+HILSHARE_CHECK name=fibonacci status=PASS answer=55 cycles=2541 min_cycles=2497 max_cycles=2582 us=25.41 overhead_us=14.44 samples=5 stack_bytes=864
 ```
 
 `stack_bytes` is from the first run. If less than 256 bytes of stack are free when the check
@@ -76,10 +76,10 @@ error.
 Add a line to `fetch-dependencies.sh`, and the include path to your `Makefile`:
 
 ```sh
-fetch run https://github.com/hilshare/run c4346c9d3b1128bd82eae878f8a0c3af446a4714
+fetch run https://github.com/hilshare/run 1176876874b5042c86e491fd9aaffb6cf5cbeaab
 ```
 
-That's the commit of `v0.1.1`.
+That's the commit of `v0.2.0`.
 
 ```make
 override CPPFLAGS += -Ithird-party/run/cpp/include
